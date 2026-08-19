@@ -9,7 +9,8 @@
 #include <mutex>
 using namespace std;
 //variables
-auto rng = default_random_engine{std::chrono::system_clock::now().time_since_epoch().count()};//rng for shuffling
+//auto rng = default_random_engine{std::chrono::system_clock::now().time_since_epoch().count()};//rng for shuffling
+auto rng = default_random_engine(std::chrono::system_clock::now().time_since_epoch().count());//rng for shuffling
 int shoe[1000];//the shoe
 int hs[2][22][11] = {0};//should hit? is soft, my total, dealer upcard
 int sp[12][11] = {0};//should split?
