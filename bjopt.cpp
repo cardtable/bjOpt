@@ -6,8 +6,15 @@
 #include <utility>
 using namespace std;
 //variables
-auto rng = default_random_engine{std::chrono::system_clock::now().time_since_epoch().count()};//rng for shuffling
-int shoe[1000];//the shoe
+auto rng = default_random_engine(static_cast<unsigned>(std::chrono::system_clock::now().time_since_epoch().count()));//rng for shuffling
+struct Table {//one shoe being dealt at one table
+    int shoe[1000];
+    int si = 0;//cards dealt at this table
+    int rc = 0;//running count at this table
+};
+Table tables[3];//team play: one table per spotter
+int *shoe = tables[0].shoe;//the shoe of the table currently being played
+int active = 0;//index of the table currently being played
 int hs[2][22][11] = {0};//should hit? is soft, my total, dealer upcard
 int sp[12][11] = {0};//should split?
 int db[2][22][11] = {0};//should double?
@@ -47,11 +54,23 @@ int debug = 1;
 int maxBet = 1;
 int minBet = 1;
 int maxRisk = 1;
+//team play (Big Player): spotters count their own tables, the big player jumps in when the true count hits callIn
+int teamSize = 1;//1 = solo, 2 = 1 spotter + big player, 3 = 2 spotters + big player
+int callIn = 2;//true count at which a spotter calls in the big player
+int bpExit = 0;//big player leaves the table once the true count drops to this or lower
+int spotterBet = 0;//spotters' flat bet; 0 = back-count only (cards are still dealt to burn the shoe)
+//camouflage: bet deviations so the betting pattern doesn't track the count perfectly
+double camoNoise = 0;//% chance each bet is shifted one true count level up or down
+int maxJump = 0;//max multiple a bet may rise over the previous bet unless the previous hand won (parlay cover); 0 = off
+uniform_real_distribution<double> unif(0.0, 1.0);
 //functions:try to keep number of functions as low as possible
 void assignArray(int a[7], int b[7]);
 void shuffle();//shuffles shoe
 pair<int, double> simulate();//returns number of rounds played; then the bankroll remaining after the simulation
 int doShoe(double &br);//returns number of rounds played
+int doTeamShoe(double &br);//team play version of doShoe; returns number of round steps (tables play in parallel)
+void useTable(int t);//switch the active shoe/count to table t
+int camoBet(int level, int prevBet, int prevWon);//bet for a true count after applying camouflage deviations
 double doRound();//returns number of bets won or lost
 int doHand();//plays a single hand, returns the total of the hand
 inline int tc();//returns true count aka running count divided by number of decks remaining
@@ -93,6 +112,23 @@ int main(){
         cout << "Max risk in %:";
         cin >> maxRisk;
     }
+    cout << "Team size [1 = solo, 2, 3]:";
+    cin >> teamSize;
+    teamSize = max(1, min(3, teamSize));
+    if (teamSize > 1) {
+        cout << "Big player call-in true count:";
+        cin >> callIn;
+        cout << "Big player leaves at true count <=:";
+        cin >> bpExit;
+        cout << "Spotter flat bet (0 = back-count only):";
+        cin >> spotterBet;
+    }
+    cout << "Camouflage: % chance to deviate bet one count level:";
+    cin >> camoNoise;
+    cout << "Camouflage: max bet raise multiple without a win (0 = off):";
+    cin >> maxJump;
+    numCards = numDeck * 52;
+    numPen = penetration * 52;
     for (int i = 2; i <= 21; i++){//player hand total, initialize hard counts first. Hit or stand?
         for (int j = 1; j <= 10; j++){//dealer hand total
             switch (i) {
@@ -342,6 +378,25 @@ void shuffle(){
     }
     shuffle(shoe, shoe + numCards, rng);
     si = 0;
+    rc = 0;
+}
+void useTable(int t){
+    tables[active].si = si;
+    tables[active].rc = rc;
+    active = t;
+    shoe = tables[t].shoe;
+    si = tables[t].si;
+    rc = tables[t].rc;
+}
+int camoBet(int level, int prevBet, int prevWon){
+    level = max(0, min(6, level));
+    if (camoNoise > 0 && unif(rng) * 100 < camoNoise){
+        level += unif(rng) < 0.5 ? -1 : 1;
+        level = max(0, min(6, level));
+    }
+    int bet = spread[level];
+    if (maxJump > 0 && prevBet > 0 && !prevWon && bet > prevBet * maxJump) bet = prevBet * maxJump;
+    return bet;
 }
 inline int tc(){
     int ret = rc;
@@ -354,12 +409,19 @@ int doShoe(double &br){
     rc = 0;
     int ret  = 0;//number of rounds
     int bet = 0;
+    int prevBet = 0;
+    int prevWon = 0;
+    double r = 0;
     if (debug) cout << "shoe starting bankroll: " << br << endl;
     shuffle();
-    while (cnt > -1 && br >= 8 * spread[cnt] && br <= goal && numDeck * 52 - si >= penetration * 52){
-        if (debug) cout << "true count: " << cnt << ", rc: " << rc << ", cards used:" << si <<endl;
-        bet = spread[cnt];
-        br += bet * doRound();
+    while (cnt > -1 && br <= goal && numCards - si >= numPen){
+        bet = camoBet(cnt, prevBet, prevWon);
+        if (br < 8 * bet) break;
+        if (debug) cout << "true count: " << cnt << ", rc: " << rc << ", cards used:" << si << ", bet: " << bet << endl;
+        r = doRound();
+        br += bet * r;
+        prevBet = bet;
+        prevWon = r > 0;
         ret++;
         if (debug) cout << "bankroll after the round: " << br << endl;
         cnt = tc();
@@ -367,11 +429,68 @@ int doShoe(double &br){
     if (debug) cout << "End shoe" << endl;
     return ret;
 }
+int doTeamShoe(double &br){
+    int nt = teamSize - 1;//number of tables being spotted
+    int ret = 0;//number of round steps; all tables deal one round per step
+    int live[3] = {0};
+    for (int t = 0; t < nt; t++){
+        useTable(t);
+        shuffle();
+        live[t] = 1;
+    }
+    int bpAt = -1;//table the big player is sitting at, -1 = waiting
+    int bpPrevBet = 0;
+    int bpPrevWon = 0;
+    if (debug) cout << "team shoe starting bankroll: " << br << endl;
+    while (br <= goal){
+        int anyLive = 0;
+        //a waiting big player goes to the hottest called-in table
+        if (bpAt == -1){
+            int best = callIn - 1;
+            for (int t = 0; t < nt; t++){
+                if (!live[t]) continue;
+                useTable(t);
+                int c = tc();
+                if (c > best) {
+                    best = c;
+                    bpAt = t;
+                }
+            }
+            bpPrevBet = 0;//entering a table: no previous bet to jump from
+        }
+        for (int t = 0; t < nt; t++){
+            if (!live[t]) continue;
+            useTable(t);
+            if (numCards - si < numPen){
+                live[t] = 0;
+                if (bpAt == t) bpAt = -1;
+                continue;
+            }
+            anyLive = 1;
+            cnt = tc();
+            if (bpAt == t && cnt <= bpExit) bpAt = -1;//count cooled off, big player walks
+            int isBp = bpAt == t;
+            int bet = isBp ? camoBet(cnt, bpPrevBet, bpPrevWon) : spotterBet;
+            if (br < 8 * bet) return ret;
+            if (debug) cout << "table " << t << (isBp ? " [BP]" : " [spotter]") << " true count: " << cnt << ", bet: " << bet << endl;
+            double r = doRound();
+            br += bet * r;
+            if (isBp){
+                bpPrevBet = bet;
+                bpPrevWon = r > 0;
+            }
+        }
+        if (!anyLive) break;
+        ret++;
+    }
+    if (debug) cout << "End team shoe" << endl;
+    return ret;
+}
 pair<int, double> simulate(){
     int ret1 = 0;
     double ret2 = bankroll;
-    while (ret2 > spread[cnt] * 8 && ret2 < goal){
-        ret1 += doShoe(ret2);
+    while (ret2 > spread[0] * 8 && ret2 < goal){
+        ret1 += teamSize > 1 ? doTeamShoe(ret2) : doShoe(ret2);
     }
     pair<int,double> ret;
     ret.first = ret1;
